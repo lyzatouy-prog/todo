@@ -1,3 +1,7 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
@@ -31,13 +35,12 @@ class MyHomePage extends StatefulWidget {
 }
 
 class _MyHomePageState extends State<MyHomePage> {
-  BoxCollection? collection;
-  CollectionBox<dynamic>? box;
+  Box<dynamic>? box;
   List<Map<String, dynamic>> data = [];
   bool isStorageReady = false;
+  bool isSaving = false;
 
   int? updateId;
-  String updateTitle = '';
 
   final TextEditingController controllerTitle = TextEditingController();
 
@@ -49,18 +52,36 @@ class _MyHomePageState extends State<MyHomePage> {
 
   Future<void> onRead() async {
     try {
-      final openedCollection = await BoxCollection.open("db", {"data"});
-      collection = openedCollection;
-      box = await openedCollection.openBox("data");
-      final storedData = await box!.get("tasks");
+      await Hive.initFlutter();
+      box = await Hive.openBox("todo_tasks");
+      dynamic storedData = box!.get("tasks");
+      if (kIsWeb) {
+        try {
+          final oldCollection = await BoxCollection.open("db", {"data"});
+          final oldBox = await oldCollection.openBox<dynamic>("data");
+          final oldValue = await oldBox.get("tasks");
+          if (oldValue != null) {
+            try {
+              final oldData = _decodeTasks(oldValue);
+              if (oldValue is List ||
+                  oldValue is Uint8List ||
+                  oldValue is ByteBuffer) {
+                await box!.put("tasks", oldData);
+                storedData = oldData;
+              }
+            } on FormatException {
+              debugPrint("Could not decode previously stored web tasks.");
+            }
+          }
+          oldCollection.close();
+        } catch (error) {
+          debugPrint("Could not migrate previously stored web tasks: $error");
+        }
+      }
+      final loadedData = _decodeTasks(storedData);
       if (!mounted) return;
       setState(() {
-        data = storedData is List
-            ? storedData
-                  .whereType<Map>()
-                  .map((item) => Map<String, dynamic>.from(item))
-                  .toList()
-            : [];
+        data = loadedData;
         isStorageReady = true;
       });
     } catch (error) {
@@ -111,10 +132,17 @@ class _MyHomePageState extends State<MyHomePage> {
                     child: TextField(
                       controller: controllerTitle,
                       onSubmitted: (_) => onSave(),
+                      enabled: !isSaving,
                     ),
                   ),
-                  IconButton(onPressed: onClose, icon: const Icon(Icons.close)),
-                  IconButton(onPressed: onSave, icon: const Icon(Icons.check)),
+                  IconButton(
+                    onPressed: isSaving ? null : onClose,
+                    icon: const Icon(Icons.close),
+                  ),
+                  IconButton(
+                    onPressed: isSaving ? null : onSave,
+                    icon: const Icon(Icons.check),
+                  ),
                 ],
                 const SizedBox(width: 20),
               ],
@@ -129,25 +157,25 @@ class _MyHomePageState extends State<MyHomePage> {
   }
 
   Future<void> onCreate() async {
-    if (box == null) return;
+    if (!_canPersist) return;
     final id = DateTime.now().millisecondsSinceEpoch;
     setState(() {
       data.add({"id": id, "title": "New $id"});
     });
     try {
-      await box!.put("tasks", data);
+      await _persistTasks(data);
     } catch (error) {
       debugPrint("Could not create task: $error");
     }
   }
 
   Future<void> onDelete(int id) async {
-    if (box == null) return;
+    if (!_canPersist) return;
     setState(() {
       data.removeWhere((e) => e["id"] == id);
     });
     try {
-      await box!.put("tasks", data);
+      await _persistTasks(data);
     } catch (error) {
       debugPrint("Could not delete task: $error");
     }
@@ -155,32 +183,71 @@ class _MyHomePageState extends State<MyHomePage> {
 
   void onUpdate(int id) {
     updateId = id;
-    updateTitle = data.firstWhere((e) => e["id"] == id)["title"].toString();
-    controllerTitle.text = updateTitle;
+    controllerTitle.text = data
+        .firstWhere((e) => e["id"] == id)["title"]
+        .toString();
     setState(() {});
   }
 
   void onClose() {
     updateId = null;
+    controllerTitle.clear();
     setState(() {});
   }
 
   Future<void> onSave() async {
-    if (updateId == null || box == null) return;
-    updateTitle = controllerTitle.text;
-    data.firstWhere((e) => e["id"] == updateId)["title"] = updateTitle;
+    if (updateId == null || !_canPersist) return;
+    final id = updateId!;
+    final title = controllerTitle.text;
+    final updatedData = data
+        .map(
+          (task) => task["id"] == id
+              ? <String, dynamic>{"id": id, "title": title}
+              : task,
+        )
+        .toList();
+    setState(() {
+      isSaving = true;
+    });
     try {
-      await box!.put("tasks", data);
+      await _persistTasks(updatedData);
       if (!mounted) return;
       setState(() {
+        data = updatedData;
         updateId = null;
+        isSaving = false;
       });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Saved: $title')));
     } catch (error) {
       debugPrint("Could not save task: $error");
       if (!mounted) return;
       setState(() {
-        updateId = null;
+        isSaving = false;
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save the change. Try again.')),
+      );
     }
+  }
+
+  bool get _canPersist => box != null;
+
+  Future<void> _persistTasks(List<Map<String, dynamic>> tasks) async {
+    await box!.put("tasks", tasks);
+  }
+
+  List<Map<String, dynamic>> _decodeTasks(dynamic storedData) {
+    if (storedData is Uint8List) {
+      storedData = jsonDecode(utf8.decode(storedData));
+    } else if (storedData is ByteBuffer) {
+      storedData = jsonDecode(utf8.decode(storedData.asUint8List()));
+    }
+    return storedData is List
+        ? storedData
+              .whereType<Map>()
+              .map((item) => Map<String, dynamic>.from(item))
+              .toList()
+        : [];
   }
 }
