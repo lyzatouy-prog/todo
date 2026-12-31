@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:hive/hive.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
 Future<void> main() async {
@@ -32,27 +31,51 @@ class MyHomePage extends StatefulWidget {
 }
 
 class _MyHomePageState extends State<MyHomePage> {
-  var collection;
-  var box;
-  var data = [];
+  BoxCollection? collection;
+  CollectionBox<dynamic>? box;
+  List<Map<String, dynamic>> data = [];
+  bool isStorageReady = false;
 
-  var update_id = null;
-  var update_title;
+  int? updateId;
+  String updateTitle = '';
 
-  TextEditingController? controller_title = TextEditingController();
+  final TextEditingController controllerTitle = TextEditingController();
 
   @override
   void initState() {
     super.initState();
-    on_read();
+    onRead();
   }
 
-  Future<void> on_read() async {
-    collection = await BoxCollection.open("db", {"data"});
-    box = await collection.openBox("data");
-    data = await box.get("tasks") ?? [];
-    // print(data);
-    setState(() {});
+  Future<void> onRead() async {
+    try {
+      final openedCollection = await BoxCollection.open("db", {"data"});
+      collection = openedCollection;
+      box = await openedCollection.openBox("data");
+      final storedData = await box!.get("tasks");
+      if (!mounted) return;
+      setState(() {
+        data = storedData is List
+            ? storedData
+                  .whereType<Map>()
+                  .map((item) => Map<String, dynamic>.from(item))
+                  .toList()
+            : [];
+        isStorageReady = true;
+      });
+    } catch (error) {
+      debugPrint("Could not read tasks: $error");
+      if (!mounted) return;
+      setState(() {
+        isStorageReady = true;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    controllerTitle.dispose();
+    super.dispose();
   }
 
   @override
@@ -67,79 +90,97 @@ class _MyHomePageState extends State<MyHomePage> {
           for (var d in data)
             Row(
               children: [
-                if (update_id != d["id"]) ...[
-                  //
-                  Text("${d["title"]}", style: TextStyle(fontSize: 20)),
-                  //
+                if (updateId != d["id"]) ...[
+                  Expanded(
+                    child: Text(
+                      "${d["title"]}",
+                      style: const TextStyle(fontSize: 20),
+                    ),
+                  ),
                   Spacer(),
                   IconButton(
-                    onPressed: () => on_update(d["id"]),
-                    icon: Icon(Icons.edit),
-                  ), // IconButton
+                    onPressed: () => onUpdate(d["id"] as int),
+                    icon: const Icon(Icons.edit),
+                  ),
                   IconButton(
-                    onPressed: () => on_delete(d["id"]),
-                    icon: Icon(Icons.delete),
-                  ), // IconButton
+                    onPressed: () => onDelete(d["id"] as int),
+                    icon: const Icon(Icons.delete),
+                  ),
                 ] else ...[
                   Expanded(
-                    child: TextField(controller: controller_title), // TextField
-                  ), // Expanded
-                  IconButton(
-                    onPressed: on_close,
-                    icon: Icon(Icons.close),
-                  ), // IconButton
-                  IconButton(
-                    onPressed: on_save,
-                    icon: Icon(Icons.check),
-                  ), // IconButton
+                    child: TextField(
+                      controller: controllerTitle,
+                      onSubmitted: (_) => onSave(),
+                    ),
+                  ),
+                  IconButton(onPressed: onClose, icon: const Icon(Icons.close)),
+                  IconButton(onPressed: onSave, icon: const Icon(Icons.check)),
                 ],
-                //
-                SizedBox(width: 20),
+                const SizedBox(width: 20),
               ],
-            ), // Row
+            ),
         ],
-      ), // ListView
+      ),
       floatingActionButton: FloatingActionButton(
-        onPressed: on_create,
-        child: Icon(Icons.add),
-      ), // FloatingActionButton
-    ); // Scaffold
+        onPressed: isStorageReady ? onCreate : null,
+        child: const Icon(Icons.add),
+      ),
+    );
   }
 
-  void on_create() {
-    data.add({
-      "id": DateTime.now().millisecondsSinceEpoch,
-      "title": "New ${DateTime.now().millisecondsSinceEpoch}",
+  Future<void> onCreate() async {
+    if (box == null) return;
+    final id = DateTime.now().millisecondsSinceEpoch;
+    setState(() {
+      data.add({"id": id, "title": "New $id"});
     });
-    box.put("tasks", data);
+    try {
+      await box!.put("tasks", data);
+    } catch (error) {
+      debugPrint("Could not create task: $error");
+    }
+  }
+
+  Future<void> onDelete(int id) async {
+    if (box == null) return;
+    setState(() {
+      data.removeWhere((e) => e["id"] == id);
+    });
+    try {
+      await box!.put("tasks", data);
+    } catch (error) {
+      debugPrint("Could not delete task: $error");
+    }
+  }
+
+  void onUpdate(int id) {
+    updateId = id;
+    updateTitle = data.firstWhere((e) => e["id"] == id)["title"].toString();
+    controllerTitle.text = updateTitle;
     setState(() {});
   }
 
-  void on_delete(id) {
-    data.removeWhere((e) => e["id"] == id);
-    box.put("tasks", data);
+  void onClose() {
+    updateId = null;
     setState(() {});
   }
 
-  void on_update(id) {
-    //
-    print(id);
-    update_id = id;
-    update_title = data.firstWhere((e) => e["id"] == id)["title"];
-    controller_title?.text = update_title;
-    setState(() {});
-  }
-
-  void on_close() {
-    update_id = null;
-    setState(() {});
-  }
-
-  void on_save() {
-    update_title = controller_title?.text;
-    data.firstWhere((e) => e["id"] == update_id)["title"] = update_title;
-    box.put("tasks", data);
-    update_id = null;
-    setState(() {});
+  Future<void> onSave() async {
+    if (updateId == null || box == null) return;
+    updateTitle = controllerTitle.text;
+    data.firstWhere((e) => e["id"] == updateId)["title"] = updateTitle;
+    try {
+      await box!.put("tasks", data);
+      if (!mounted) return;
+      setState(() {
+        updateId = null;
+      });
+    } catch (error) {
+      debugPrint("Could not save task: $error");
+      if (!mounted) return;
+      setState(() {
+        updateId = null;
+      });
+    }
   }
 }
